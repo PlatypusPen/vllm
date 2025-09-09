@@ -412,6 +412,12 @@ class MPClient(EngineCoreClient):
                     start_index=start_index,
                     local_start_index=local_start_index)
 
+            parallel_config = vllm_config.parallel_config
+            dp_size = parallel_config.data_parallel_size
+            dp_rank = parallel_config.data_parallel_rank
+            offline_mode = parallel_config.data_parallel_rank_local is not None
+            self.engine_ranks = ([dp_rank] if offline_mode else list(range(dp_size)))
+
             self.core_engine = self.core_engines[0]
 
             # Wait for engine core process(es) to start.

@@ -88,6 +88,11 @@ class OpenAIServingCompletion(OpenAIServing):
         # success status before we actually start generating text :).
         if self.engine_client.errored:
             raise self.engine_client.dead_error
+        
+        # For decode side pre-process optimization.
+        # if exists, replace prompt with request.kv_transfer_params
+        if request.kv_transfer_params and "prompt_token_ids" in request.kv_transfer_params:
+            request.prompt = request.kv_transfer_params["prompt_token_ids"]
 
         # Return error for unsupported features.
         if request.suffix is not None:
@@ -112,7 +117,7 @@ class OpenAIServingCompletion(OpenAIServing):
             ) = self._maybe_get_adapters(request)
 
             tokenizer = await self.engine_client.get_tokenizer(lora_request)
-
+            st = time.time()
             request_prompts, engine_prompts = await self._preprocess_completion(
                 request,
                 tokenizer,
@@ -120,6 +125,8 @@ class OpenAIServingCompletion(OpenAIServing):
                 truncate_prompt_tokens=request.truncate_prompt_tokens,
                 add_special_tokens=request.add_special_tokens,
             )
+            duration = time.time() - st
+            logger.debug(f"<<<Total time of _preprocess_completion:{duration*1000} ms")
         except ValueError as e:
             logger.exception("Error in preprocessing prompt inputs")
             return self.create_error_response(str(e))
@@ -248,6 +255,13 @@ class OpenAIServingCompletion(OpenAIServing):
 
             final_res_batch_checked = cast(list[RequestOutput],
                                            final_res_batch)
+
+            prompt_token_ids = []
+            for req_output in final_res_batch_checked:
+                prompt_token_ids.append(req_output.prompt_token_ids) 
+            if final_res_batch_checked[0].kv_transfer_params:
+                ## In Prefill node, the response will carry prompt_token_ids with kv_transfer_params
+                final_res_batch_checked[0].kv_transfer_params["prompt_token_ids"] = prompt_token_ids
 
             response = self.request_output_to_completion_response(
                 final_res_batch_checked,

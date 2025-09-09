@@ -38,8 +38,12 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.version import __version__ as VLLM_VERSION
+from concurrent.futures import ThreadPoolExecutor
+
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 
 logger = init_logger(__name__)
+
 
 POLLING_TIMEOUT_S = 2.5
 HANDSHAKE_TIMEOUT_MINS = 5
@@ -66,6 +70,14 @@ class EngineCore:
                     VLLM_VERSION, vllm_config)
 
         self.log_stats = log_stats
+        additional_config = vllm_config.additional_config
+        if additional_config:
+            self.async_pull_kv = additional_config.get(
+                "async_pull_kv", False)
+        else:
+            self.async_pull_kv = False
+        if self.async_pull_kv:
+            self.pull_kv_lock = threading.Lock()
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -98,6 +110,15 @@ class EngineCore:
                 "This scheduler interface is not public and "
                 "compatibility may not be maintained.",
                 vllm_config.scheduler_config.scheduler_cls)
+        additional_config = vllm_config.additional_config
+        self.async_schedule = False
+        self.step_num = 1
+        if additional_config:
+            self.async_schedule = additional_config.get(
+                    "async_schedule", False)
+
+            if additional_config.get("multi_step", False):
+                self.step_num = 4
 
         self.scheduler: SchedulerInterface = Scheduler(
             vllm_config=vllm_config,
@@ -108,6 +129,7 @@ class EngineCore:
             log_stats=self.log_stats,
         )
 
+        self.scheduler.num_lookahead_tokens = (self.step_num - 1) * (1 + self.scheduler.num_spec_tokens)
         # Setup MM Input Mapper.
         self.mm_input_cache_server = MirroredProcessingCache(
             vllm_config.model_config)
@@ -119,11 +141,35 @@ class EngineCore:
         self.batch_queue_size = self.model_executor.max_concurrent_batches
         self.batch_queue: Optional[queue.Queue[tuple[Future[ModelRunnerOutput],
                                                      SchedulerOutput]]] = None
+
+        if self.async_schedule:
+            self._slow_executor = ThreadPoolExecutor(max_workers=1)
+            self._rank = os.environ.get('VLLM_DP_RANK_LOCAL')
+            if self._rank is None:
+                self._rank = os.environ.get('ASCEND_RT_VISIBLE_DEVICES')
+                if self._rank is None:
+                    self._rank = 0
+                else:
+                    self._rank = self._rank.split(",")
+                    self._rank = int(self._rank[0])
+            else:
+                self._rank = int(self._rank)
+            self._rank = self._rank % 16
+            self._slow_future = self._slow_executor.submit(self.set_thread_rank, self._rank)
+            self._slow_future.result()
+            self._slow_future = None
+            self.cur_batch = None
+            self.last_batch = None
+
         if self.batch_queue_size > 1:
             logger.info("Batch queue is enabled with size %d",
                         self.batch_queue_size)
             self.batch_queue = queue.Queue(self.batch_queue_size)
         self.vllm_config = vllm_config
+
+    def set_thread_rank(self, rank):
+        import torch
+        torch.npu.set_device("npu:" + str(rank))
 
     def _initialize_kv_caches(
             self, vllm_config: VllmConfig) -> tuple[int, int, KVCacheConfig]:
@@ -186,10 +232,13 @@ class EngineCore:
             # Start grammar compilation asynchronously
             self.structured_output_manager.grammar_init(req)
 
-        if req.kv_transfer_params is not None and (
-                not self.scheduler.get_kv_connector()):
-            logger.warning("Got kv_transfer_params, but no KVConnector found. "
-                           "Disabling KVTransfer for this request.")
+        if req.kv_transfer_params is not None:
+            if not self.scheduler.get_kv_connector():
+                logger.warning("Got kv_transfer_params, but no KVConnector found. "
+                            "Disabling KVTransfer for this request.")
+            if self.async_pull_kv:
+                if req.kv_transfer_params["fast_path"]:
+                    req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
 
         self.scheduler.add_request(req)
 
@@ -222,11 +271,78 @@ class EngineCore:
                 outputs=[],
                 scheduler_stats=self.scheduler.make_stats(),
             )
-        scheduler_output = self.scheduler.schedule()
+        if self.async_pull_kv:
+            with self.pull_kv_lock:
+                scheduler_output = self.scheduler.schedule()
+        else:
+            scheduler_output = self.scheduler.schedule()
+        scheduler_output.num_step = self.step_num
+        for req_id, num_scheduled_token in scheduler_output.num_scheduled_tokens.items():
+            self.scheduler.requests[req_id].num_computed_tokens += num_scheduled_token * (self.step_num - 1)
         model_output = self.execute_model(scheduler_output)
         engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output)  # type: ignore
+            scheduler_output, model_output, num_steps=self.step_num)  # type: ignore
 
+        return engine_core_outputs
+
+    def step_async(self) -> EngineCoreOutputs:
+        """Schedule, execute, and make output."""
+
+        if not self.scheduler.has_requests():
+            self.cur_batch = None
+            self.last_batch = None
+            if self._slow_future is not None:
+                self._slow_future.cancel()
+            self._slow_future = None
+            return EngineCoreOutputs(
+                outputs=[],
+                scheduler_stats=self.scheduler.make_stats(),
+            )
+
+        engine_core_outputs = EngineCoreOutputs(
+                outputs=[],
+                scheduler_stats=self.scheduler.make_stats(),
+            )
+        if self.async_pull_kv:
+            with self.pull_kv_lock:
+                self.cur_batch = self.scheduler.schedule()
+        else:
+            self.cur_batch = self.scheduler.schedule()
+        self.cur_batch.num_step = self.step_num
+        for req_id, num_scheduled_token in self.cur_batch.num_scheduled_tokens.items():
+            self.scheduler.requests[req_id].num_computed_tokens += num_scheduled_token * (self.step_num - 1)
+
+        output = None
+        if self._slow_future is not None:
+            output = self._slow_future.result()
+            for each_cached_req in self.cur_batch.scheduled_cached_reqs:
+                if each_cached_req.req_id in output.req_ids:
+                    req_idx = output.req_id_to_index[each_cached_req.req_id]
+                    new_tokens = output.sampled_token_ids[-1][req_idx]
+                    spec_tokens = None
+                    len_spec_tokens = 0
+                    if output.spec_token_ids is not None and output.spec_token_ids[-1] is not None:
+                        spec_tokens = output.spec_token_ids[-1][req_idx]
+                        len_spec_tokens = len(spec_tokens)
+                    if len(each_cached_req.new_token_ids) != self.cur_batch.num_scheduled_tokens[each_cached_req.req_id]:
+                        self.cur_batch.total_num_scheduled_tokens = self.cur_batch.total_num_scheduled_tokens - self.cur_batch.num_scheduled_tokens[each_cached_req.req_id] + len(new_tokens[-1:]) + len_spec_tokens
+                        self.cur_batch.num_scheduled_tokens[each_cached_req.req_id] = len(new_tokens[-1:]) + len_spec_tokens
+                        each_cached_req.new_token_ids = new_tokens[-1:]
+                        actual_computed_tokens = len(output.sampled_token_ids[0][req_idx])
+                        each_cached_req.num_computed_tokens =  \
+                            each_cached_req.num_computed_tokens + actual_computed_tokens \
+                            - self.last_batch.num_scheduled_tokens[each_cached_req.req_id] * self.step_num
+                        if spec_tokens is not None:
+                            self.cur_batch.scheduled_spec_decode_tokens[each_cached_req.req_id] = spec_tokens[:]
+
+        self._slow_future = self._slow_executor.submit(self.model_executor.execute_model, self.cur_batch)
+        time.sleep(0.005) # 5ms
+
+        if output is not None:
+            engine_core_outputs = self.scheduler.update_from_output(self.last_batch, output, num_steps=self.cur_batch.num_step)
+
+        self.last_batch = self.cur_batch
+        # By wcd, return None or not?
         return engine_core_outputs
 
     def step_with_batch_queue(self) -> Optional[EngineCoreOutputs]:
@@ -392,6 +508,13 @@ class EngineCoreProc(EngineCore):
 
             self.step_fn = (self.step if self.batch_queue is None else
                             self.step_with_batch_queue)
+            if self.batch_queue is None:
+                if self.async_schedule is True:
+                    self.step_fn = self.step_async
+                else:
+                    self.step_fn = self.step
+            else:
+                self.step_with_batch_queue
             self.engines_running = False
 
             # Send ready message.
@@ -617,8 +740,49 @@ class EngineCoreProc(EngineCore):
                 request_type == EngineCoreRequestType.ADD) else generic_decoder
             request = decoder.decode(data_frames)
 
+            if self.async_pull_kv:
+                if request_type == EngineCoreRequestType.ADD:
+                    self.try_pull_kv_fast_path(request)
+
             # Push to input queue for core busy loop.
             self.input_queue.put_nowait((request_type, request))
+
+    def try_pull_kv_fast_path(self, request: EngineCoreRequest):
+        req = Request.from_engine_core_request(request)
+        
+        if req.kv_transfer_params is not None:
+            req.kv_transfer_params["fast_path"] = False
+
+            with self.pull_kv_lock:
+                connector = self.scheduler.connector
+                num_external_computed_tokens, load_kv_async = (
+                        (0, False) if connector is None else
+                        connector.get_num_new_matched_tokens(
+                            req, 0))
+
+                new_computed_blocks = KVCacheBlocks.create_empty()
+
+                new_blocks = self.scheduler.kv_cache_manager.allocate_slots(
+                        req,
+                        num_external_computed_tokens,
+                        0,
+                        new_computed_blocks,
+                        num_lookahead_tokens=0,
+                        delay_cache_blocks=load_kv_async,
+                    )
+            if new_blocks is None:
+                # Let's delay to slow path.
+                return
+
+            req.kv_transfer_params["fast_path"] = True
+            connector.update_state_after_alloc(
+                        req,
+                        new_blocks,
+                        num_external_computed_tokens,
+                    )
+           
+            # Kick off pulling kv directly to worker thread
+            connector.build_connector_meta(None)
 
     def process_output_socket(self, output_path: str, engine_index: int):
         """Output socket IO thread."""
@@ -689,6 +853,11 @@ class DPEngineCoreProc(EngineCoreProc):
         dp_rank = vllm_config.parallel_config.data_parallel_rank
         super().__init__(vllm_config, on_head_node, input_address,
                          executor_class, log_stats, dp_rank)
+
+        self.enable_sleep_mode = bool(int(os.getenv("VLLM_ENABLE_SLEEP_MODE", '0')))
+        if not self.enable_sleep_mode:
+            # initialized with True, a workaround for manual api-server scaleout
+            self.engines_running = True
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
 
@@ -775,6 +944,10 @@ class DPEngineCoreProc(EngineCoreProc):
                 # There must be unfinished requests in DP peers, run a
                 # dummy forward pass.
                 self.execute_dummy_batch()
+
+            if not self.enable_sleep_mode:
+                # disable all-reduce operation, a workaround for manual api-server scale-out
+                continue
 
             # 3) All-reduce operation to determine global unfinished reqs.
             self.engines_running = self._has_global_unfinished_reqs(

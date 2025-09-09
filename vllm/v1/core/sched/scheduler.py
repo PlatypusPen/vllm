@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
+import copy
+import enum
 from typing import Any, Optional, Union
 
 from vllm.config import VllmConfig
@@ -14,14 +16,15 @@ from vllm.distributed.kv_transfer.kv_connector.factory import (
 from vllm.distributed.kv_transfer.kv_connector.v1 import (KVConnectorBase_V1,
                                                           KVConnectorRole)
 from vllm.logger import init_logger
+from vllm.utils import Device
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.v1.core.encoder_cache_manager import (EncoderCacheManager,
                                                 compute_encoder_budget)
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, CpuNpuKVCacheManager
 from vllm.v1.core.sched.interface import SchedulerInterface
 from vllm.v1.core.sched.output import (CachedRequestData, NewRequestData,
                                        SchedulerOutput)
-from vllm.v1.core.sched.utils import check_stop
+from vllm.v1.core.sched.utils import check_stop, add_token_and_check_stop
 from vllm.v1.engine import (EngineCoreEventType, EngineCoreOutput,
                             EngineCoreOutputs)
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -33,6 +36,13 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 logger = init_logger(__name__)
 
+import os
+reuse_prefilled_tokens = os.getenv("OMNI_REUSE_PREFILLED_TOKENS", "0") == "1"
+FORCE_ENABLE_CHUNK_PREFILL = os.getenv("FORCE_ENABLE_CHUNK_PREFILL", "0") == "1"
+
+class PreemptionMode(enum.Enum):
+    SWAP = enum.auto()
+    RECOMPUTE = enum.auto()
 
 class Scheduler(SchedulerInterface):
 
@@ -53,6 +63,11 @@ class Scheduler(SchedulerInterface):
         self.kv_events_config = vllm_config.kv_events_config
         self.log_stats = log_stats
         self.structured_output_manager = structured_output_manager
+        additional_config = vllm_config.additional_config
+        self.async_schedule = False
+        if additional_config:
+            self.async_schedule = additional_config.get(
+                    "async_schedule", False)
 
         # include_finished_set controls whether a separate set of finished
         # request ids should be included in the EngineCoreOutputs returned
@@ -148,6 +163,22 @@ class Scheduler(SchedulerInterface):
             enable_kv_cache_events=self.enable_kv_cache_events,
         )
 
+        self.preemption_mode = PreemptionMode.RECOMPUTE
+        if self.scheduler_config.preemption_mode == "swap":
+            self.preemption_mode = PreemptionMode.SWAP
+            cpu_kv_cache_config = copy.deepcopy(kv_cache_config)
+            cpu_kv_cache_spec = cpu_kv_cache_config.kv_cache_groups[0].kv_cache_spec
+            cpu_kv_cache_config.num_blocks = int(self.vllm_config.cache_config.swap_space_bytes //
+                                           cpu_kv_cache_spec.page_size_bytes // len(cpu_kv_cache_config.tensors))
+
+            cpu_kv_cache_manager = KVCacheManager(
+                kv_cache_config=kv_cache_config,
+                max_model_len=self.max_model_len,
+                enable_caching=False,
+            )
+
+            self.cpu_npu_kv_cache_manager = CpuNpuKVCacheManager(self.kv_cache_manager, cpu_kv_cache_manager, self.max_model_len)
+
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -164,6 +195,7 @@ class Scheduler(SchedulerInterface):
         scheduled_resumed_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
         preempted_reqs: list[Request] = []
+        swap_reqs: list[Request] = []
 
         # NOTE: structured_output_request_ids maps
         # a request's (request that uses structured output)
@@ -182,6 +214,10 @@ class Scheduler(SchedulerInterface):
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
 
+        # Blocks that need to be swapped or copied before model execution.
+        blocks_to_swap_out: list[tuple[int, int]] = []
+        blocks_to_swap_in: list[tuple[int, int]] = []
+
         # For logging.
         scheduled_timestamp = time.monotonic()
 
@@ -192,6 +228,11 @@ class Scheduler(SchedulerInterface):
 
             num_new_tokens = (request.num_tokens_with_spec -
                               request.num_computed_tokens)
+
+            # In async schedule, the num_tokens_with_spec is updated behind schedule(). Here clear the incorrect value
+            if self.async_schedule and num_new_tokens < 0:
+                num_new_tokens = 0
+
             if (0 < self.scheduler_config.long_prefill_token_threshold <
                     num_new_tokens):
                 num_new_tokens = (
@@ -212,6 +253,10 @@ class Scheduler(SchedulerInterface):
                  new_encoder_budget) = self._try_schedule_encoder_inputs(
                      request, request.num_computed_tokens, num_new_tokens,
                      encoder_budget)
+
+            if self.async_schedule:
+                if num_new_tokens == 0:
+                    num_new_tokens = 1 + self.num_spec_tokens
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -241,9 +286,18 @@ class Scheduler(SchedulerInterface):
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
                     preempted_req = self.running.pop()
-                    self.kv_cache_manager.free(preempted_req)
+                    if self.preemption_mode == PreemptionMode.SWAP:
+                        if not self.cpu_npu_kv_cache_manager.can_swap_out(preempted_req):
+                            self.kv_cache_manager.free(preempted_req)
+                            logger.info(f"Preempting request {preempted_req.request_id} has been released.")
+                            can_schedule = False
+                            break
+                        self._swap_out(preempted_req, blocks_to_swap_out)
+                        logger.info(f"Request {request.request_id} swapped out, blocks_to_swap_out:{blocks_to_swap_out}")
+                    else:
+                        self.kv_cache_manager.free(preempted_req)
+                        preempted_req.num_computed_tokens = 0
                     preempted_req.status = RequestStatus.PREEMPTED
-                    preempted_req.num_computed_tokens = 0
                     if self.log_stats:
                         preempted_req.record_event(
                             EngineCoreEventType.PREEMPTED, scheduled_timestamp)
@@ -389,12 +443,15 @@ class Scheduler(SchedulerInterface):
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
-                    num_new_tokens = request.num_tokens - num_computed_tokens
+                    num_new_tokens = request.num_tokens_with_spec - num_computed_tokens
                     if (0 < self.scheduler_config.long_prefill_token_threshold
                             < num_new_tokens):
                         num_new_tokens = (
                             self.scheduler_config.long_prefill_token_threshold)
-                    num_new_tokens = min(num_new_tokens, token_budget)
+                    if FORCE_ENABLE_CHUNK_PREFILL:
+                        num_new_tokens = min(num_new_tokens, token_budget)
+                    elif num_new_tokens > token_budget:
+                        break
                     assert num_new_tokens > 0
 
                     # Schedule encoder inputs.
@@ -407,6 +464,12 @@ class Scheduler(SchedulerInterface):
                         if num_new_tokens == 0:
                             # The request cannot be scheduled.
                             break
+                if self.preemption_mode == PreemptionMode.SWAP and request.status == RequestStatus.PREEMPTED:
+                    if not self.cpu_npu_kv_cache_manager.can_swap_in(request, num_new_tokens, num_new_local_computed_tokens, self.num_lookahead_tokens):
+                        logger.info(f"Request {request.request_id} cannot be swapped in")
+                        break
+                    self._swap_in(request, blocks_to_swap_in)
+                    logger.info(f"Request {request.request_id} swapped in, blocks_to_swap_in:{blocks_to_swap_in}")
 
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
@@ -419,7 +482,6 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     # The request cannot be scheduled.
                     break
-
                 # KVConnector: update internal state after allocation.
                 # This information is used to determine if a load is
                 # needed for this request.
@@ -443,6 +505,15 @@ class Scheduler(SchedulerInterface):
                     structured_output_request_ids[
                         request.request_id] = req_index
                 req_index += 1
+                if request.spec_token_ids:
+                    num_scheduled_spec_tokens = (num_new_tokens +
+                                                    request.num_computed_tokens -
+                                                    request.num_tokens)
+                    if num_scheduled_spec_tokens > 0:
+                        # Trim spec_token_ids list to num_scheduled_spec_tokens.
+                        del request.spec_token_ids[num_scheduled_spec_tokens:]
+                        scheduled_spec_decode_tokens[request.request_id] = (
+                            request.spec_token_ids)
                 self.running.append(request)
                 if self.log_stats:
                     request.record_event(EngineCoreEventType.SCHEDULED,
@@ -545,6 +616,8 @@ class Scheduler(SchedulerInterface):
             free_encoder_input_ids=self.encoder_cache_manager.get_freed_ids(),
             structured_output_request_ids=structured_output_request_ids,
             grammar_bitmask=grammar_bitmask,
+            blocks_to_swap_in=blocks_to_swap_in,
+            blocks_to_swap_out=blocks_to_swap_out,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -574,6 +647,22 @@ class Scheduler(SchedulerInterface):
 
         self.finished_req_ids = set()
         return scheduler_output
+
+    def _swap_in(
+            self,
+            req: Request,
+            blocks_to_swap_in: list[tuple[int, int]],
+    ) -> None:
+        mapping = self.cpu_npu_kv_cache_manager.swap(req, Device.CPU, Device.GPU)
+        blocks_to_swap_in.extend(mapping)
+
+    def _swap_out(
+            self,
+            req: Request,
+            blocks_to_swap_out: list[tuple[int, int]],
+    ) -> None:
+        mapping = self.cpu_npu_kv_cache_manager.swap(req, Device.GPU, Device.CPU)
+        blocks_to_swap_out.extend(mapping)
 
     def _make_cached_request_data(
         self,
@@ -693,6 +782,7 @@ class Scheduler(SchedulerInterface):
         self,
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
+        num_steps: int = 1,
     ) -> EngineCoreOutputs:
         sampled_token_ids = model_runner_output.sampled_token_ids
         spec_token_ids = model_runner_output.spec_token_ids
@@ -727,13 +817,13 @@ class Scheduler(SchedulerInterface):
                 # num_computed_tokens is decreased by the number of rejected
                 # tokens, where is given by:
                 # len(scheduled_spec_token_ids) + 1 - len(generated_token_ids).
-                num_tokens_rejected = (len(scheduled_spec_token_ids) + 1 -
-                                       len(generated_token_ids))
+                num_tokens_rejected = (len(scheduled_spec_token_ids) * num_steps + num_steps -
+                                    len(generated_token_ids))
                 request.num_computed_tokens -= num_tokens_rejected
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
-                    num_draft_tokens=len(scheduled_spec_token_ids),
-                    num_accepted_tokens=len(generated_token_ids) - 1)
+                    num_draft_tokens=len(scheduled_spec_token_ids) * num_steps,
+                    num_accepted_tokens=len(generated_token_ids) - num_steps)
 
             cached_encoder_input_ids = (
                 self.encoder_cache_manager.get_cached_input_ids(request))
@@ -757,16 +847,17 @@ class Scheduler(SchedulerInterface):
             # Append generated tokens and check for stop. Note that if
             # a request is still being prefilled, we expect the model runner
             # to return empty token ids for the request.
-            for num_new, output_token_id in enumerate(new_token_ids, 1):
-                request.append_output_token_ids(output_token_id)
 
-                # Check for stop and update request state.
-                # This must be called before we make the EngineCoreOutput.
-                stopped = check_stop(request, self.max_model_len)
-                if stopped:
-                    kv_transfer_params = self._free_request(request)
-                    del new_token_ids[num_new:]  # Trim new tokens if needed.
-                    break
+            stopped, num_new = add_token_and_check_stop(new_token_ids, request, self.max_model_len)
+            if stopped:
+                kv_transfer_params = self._free_request(request)
+                del new_token_ids[num_new:]  # Trim new tokens if needed.
+            # KVTransfer: if loading kv failed, abort the running request
+            aborted = False
+            if req_id in (model_runner_output.loading_kv_failure or ()):
+                request.stop_reason = "Abort for KV loading failure"
+                self.finish_requests(req_id, RequestStatus.FINISHED_ABORTED)
+                aborted = True
 
             # Extract sample logprobs if needed.
             if request.sampling_params.logprobs is not None and logprobs:
@@ -814,8 +905,10 @@ class Scheduler(SchedulerInterface):
                 # Invariant: EngineCore returns no partial prefill outputs.
                 assert not prompt_logprobs_tensors
 
-            if not stopped:
+            if not stopped and not aborted:
                 new_running.append(request)
+        # KVTransfer: if loading kv failed, abort the requests
+        self._abort_loading_kv_failure_reqs(model_runner_output, outputs)
 
         # P/D: update state for finished KV Transfers.
         self._update_from_kv_xfer_finished(model_runner_output)
@@ -827,11 +920,12 @@ class Scheduler(SchedulerInterface):
             if req_data.req_id not in self.finished_req_ids:
                 self._cached_reqs_data[req_data.req_id].append(req_data)
 
-        self.running = new_running
+        # switch the order of self.make_stats() and self.running = new_running to make the statistic of running request accurate
         engine_core_outputs = EngineCoreOutputs(
             outputs=outputs,
             scheduler_stats=self.make_stats(spec_decoding_stats),
         )
+        self.running = new_running
         if self.include_finished_set:
             #TODO currently sending duplicates here, improve this
             engine_core_outputs.finished_requests = (
@@ -869,7 +963,7 @@ class Scheduler(SchedulerInterface):
 
             if request.status == RequestStatus.RUNNING:
                 self.running.remove(request)
-            else:
+            elif request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
                 self.waiting.remove(request)
             request.status = finished_status
             self._free_request(request)
@@ -891,6 +985,10 @@ class Scheduler(SchedulerInterface):
     def _free_blocks(self, request: Request):
         assert request.is_finished()
         assert request.request_id not in self._cached_reqs_data
+        if self.scheduler_config.preemption_mode == "swap":
+           logger.info("Request {request.request_id} free cpu blocks")
+           self.cpu_npu_kv_cache_manager.free(request, Device.CPU)
+
         self.kv_cache_manager.free(request)
         self.kv_cache_manager.free_block_hashes(request)
         del self.requests[request.request_id]
@@ -929,7 +1027,7 @@ class Scheduler(SchedulerInterface):
         if not self.log_stats:
             return None
         if spec_decoding_stats is None:
-            spec_decoding_stats = SpecDecodingStats.new(self.num_spec_tokens)
+            spec_decoding_stats = SpecDecodingStats.new(num_draft_tokens)
         spec_decoding_stats.observe_draft(
             num_draft_tokens=num_draft_tokens,
             num_accepted_tokens=num_accepted_tokens)
@@ -956,8 +1054,8 @@ class Scheduler(SchedulerInterface):
         """
         if self.connector is None:
             return False, None
-        assert len(self.kv_cache_config.kv_cache_groups
-                   ) == 1, "KV connector only supports one KV cache group now"
+        # assert len(self.kv_cache_config.kv_cache_groups
+        #            ) == 1, "KV connector only supports one KV cache group now"
         block_ids = self.kv_cache_manager.get_block_ids(request.request_id)[0]
         return self.connector.request_finished(request, block_ids)
 
@@ -975,21 +1073,24 @@ class Scheduler(SchedulerInterface):
         """
         if request.request_id not in self.finished_recving_kv_req_ids:
             return False
-        assert len(self.kv_cache_config.kv_cache_groups
-                   ) == 1, "KV connector only supports one KV cache group now"
+        # assert len(self.kv_cache_config.kv_cache_groups
+        #            ) == 1, "KV connector only supports one KV cache group now"
         # Now that the blocks are ready, actually cache them.
         block_ids = self.kv_cache_manager.get_block_ids(request.request_id)[0]
         num_computed_tokens = len(block_ids) * self.block_size
         if num_computed_tokens == request.num_tokens:
             num_computed_tokens -= 1
-        self.kv_cache_manager.single_type_manager.cache_blocks(
-            request,
-            self.kv_cache_manager.req_to_block_hashes[request.request_id],
-            num_computed_tokens,
-        )
 
+        if reuse_prefilled_tokens:
+            if request.sampling_params.extra_args['kv_transfer_params'] and "prefilled_token" in request.sampling_params.extra_args['kv_transfer_params']:
+                request.prompt_token_ids.extend(request.sampling_params.extra_args['kv_transfer_params']['prefilled_token'])
+                request.append_output_token_ids(request.sampling_params.extra_args['kv_transfer_params']['prefilled_token'])
+        
+        # due to no speculative trans from prefill node, push one manually
+        if self.vllm_config.speculative_config is not None:
+            request.spec_token_ids.extend([0] * self.vllm_config.speculative_config.num_speculative_tokens)
         # Update the request state for scheduling.
-        request.num_computed_tokens = num_computed_tokens
+        request.num_computed_tokens = request.num_tokens - 1
 
         # Return that we are ready.
         self.finished_recving_kv_req_ids.remove(request.request_id)
@@ -1012,4 +1113,31 @@ class Scheduler(SchedulerInterface):
             self.finished_recving_kv_req_ids.add(req_id)
         for req_id in (model_runner_output.finished_sending or ()):
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            self._free_blocks(self.requests[req_id])
+            if req_id in self.requests:
+                self._free_blocks(self.requests[req_id])
+
+    def _abort_loading_kv_failure_reqs(self, model_runner_output: ModelRunnerOutput, outputs: list[EngineCoreOutput]):
+        """
+        get loading kv failure request ids from the output
+        The Worker side connectors add loading_kv_failure to the output.
+        if loading_kv_failure: abort the requests
+
+        return True if request_id in model_runner_output.loading_kv_failure
+        """
+        for req_id in (model_runner_output.loading_kv_failure or ()):
+            logger.debug("Loading KV failed request %s", req_id)
+            request = self.requests.get(req_id)
+            if request is None:
+                # Invalid request ID.
+                continue
+            request.stop_reason = "Abort for KV loading failure"
+            self.finish_requests(req_id, RequestStatus.FINISHED_ABORTED)
+            outputs.append(
+                EngineCoreOutput(
+                    request_id=req_id,
+                    new_token_ids=[0],
+                    finish_reason=request.get_finished_reason(),
+                    stop_reason=request.stop_reason,
+                )
+            )
+

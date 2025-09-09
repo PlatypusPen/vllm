@@ -159,8 +159,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if self.speculative_config.method == "ngram":
                     self.drafter = NgramProposer(self.vllm_config)
                 elif self.speculative_config.use_eagle():
-                    self.drafter = EagleProposer(self.vllm_config, self.device,
-                                                 self)  # type: ignore
+                    self.drafter = None
+
                     if self.speculative_config.method == "eagle3":
                         self.use_aux_hidden_state_outputs = True
                 elif self.speculative_config.method == "medusa":
@@ -170,7 +170,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 else:
                     raise ValueError("Unknown speculative decoding method: "
                                      f"{self.speculative_config.method}")
-                self.rejection_sampler = RejectionSampler()
+                self.rejection_sampler = None
 
         # Request states.
         self.requests: dict[str, CachedRequestState] = {}

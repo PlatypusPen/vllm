@@ -190,6 +190,12 @@ class KVConnectorBase_V1(ABC):
         """
         return None, None
 
+    def get_load_kv_failure_reqs(self) -> Optional[set[str]]:
+        """
+        Return kv loading failure requests
+        """
+        return None
+
     # ==============================
     # Scheduler-side methods
     # ==============================

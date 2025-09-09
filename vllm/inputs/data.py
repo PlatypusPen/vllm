@@ -7,7 +7,8 @@ from typing_extensions import NotRequired, TypedDict, TypeIs, TypeVar
 
 if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalDataDict, MultiModalInputs
-
+import os
+reuse_prefilled_tokens = os.getenv("OMNI_REUSE_PREFILLED_TOKENS", "0") == "1"
 
 class TextPrompt(TypedDict):
     """Schema for a text prompt."""
@@ -62,7 +63,12 @@ class TokensPrompt(TypedDict):
     """
     Optional cache salt to be used for prefix caching.
     """
-
+    if reuse_prefilled_tokens:
+        """
+        This is used when the model supports reusing prefilled tokens.
+        """
+        prefilled_token_ids: Optional[list[int]] = []
+        prefilled_texts: Optional[str] = ""
 
 class EmbedsPrompt(TypedDict):
     """Schema for a prompt provided via token embeddings."""

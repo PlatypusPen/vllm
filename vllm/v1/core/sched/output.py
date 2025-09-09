@@ -151,3 +151,7 @@ class SchedulerOutput:
 
     # KV Cache Connector metadata.
     kv_connector_metadata: Optional[KVConnectorMetadata] = None
+    # Number of steps to schedule
+    num_step: Optional[int] = 1
+    blocks_to_swap_in: list[tuple[int, int]] = None
+    blocks_to_swap_out: list[tuple[int, int]] = None

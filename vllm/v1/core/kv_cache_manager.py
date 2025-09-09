@@ -6,7 +6,7 @@ from typing import Optional
 
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.logger import init_logger
-from vllm.utils import sha256
+from vllm.utils import (sha256, Device)
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (BlockHashType, KVCacheBlock,
                                          hash_request_tokens)
@@ -177,6 +177,7 @@ class KVCacheManager:
         num_draft_tokens: int = 0,
         num_lookahead_tokens: int = 0,
         delay_cache_blocks: bool = False,
+        is_swap: bool = False
     ) -> Optional[KVCacheBlocks]:
         """Add slots for a request with new tokens to append.
 
@@ -213,7 +214,7 @@ class KVCacheManager:
         Returns:
             A list of new allocated blocks.
         """
-        if num_new_tokens == 0:
+        if num_new_tokens == 0 and not is_swap:
             raise ValueError("num_new_tokens must be greater than 0")
 
         if new_computed_blocks is not None:
@@ -272,9 +273,10 @@ class KVCacheManager:
         # Speculated tokens might be rejected in the future, so we does
         # not cache any speculated tokens. We only cache blocks with
         # generated (accepted) tokens.
+        num_tokens_to_cache = min(num_computed_tokens + num_new_tokens, request.num_tokens)
         self.single_type_manager.cache_blocks(
             request, self.req_to_block_hashes[request.request_id],
-            num_computed_tokens + num_new_tokens - num_draft_tokens)
+            num_tokens_to_cache)
 
         return KVCacheBlocks(new_blocks)
 
@@ -367,6 +369,64 @@ class KVCacheManager:
 
     def get_block_ids(self, request_id: str) -> list[list[int]]:
         """Get the block ids of a request."""
-        assert request_id in self.single_type_manager.req_to_blocks
+        if request_id not in self.single_type_manager.req_to_blocks:
+            return [[]]
         return KVCacheBlocks(self.single_type_manager.req_to_blocks[request_id]
                              ).get_block_ids()
+
+class CpuNpuKVCacheManager:
+
+    def __init__(self, npu_cache_manager: KVCacheManager, cpu_cache_manager: KVCacheManager,max_model_len: int) -> None:
+        self.allocators = {
+            Device.GPU: npu_cache_manager,
+            Device.CPU: cpu_cache_manager
+        }
+        self.max_model_len = max_model_len
+
+    def _can_swap(self, device: Device, num_need_blocks: int = 0) -> bool:
+        num_free_blocks = self.allocators[device].single_type_manager.block_pool.get_num_free_blocks()
+        if num_free_blocks < num_need_blocks:
+            return False
+        return True
+
+    def can_swap_in(self, request: Request, num_new_tokens: int, num_new_computed_tokens: int = 0, num_lookahead_tokens: int = 0) -> bool:
+        num_computed_tokens = (request.num_computed_tokens +
+                               num_new_computed_tokens)
+        num_tokens_need_slot = min(
+            num_computed_tokens + num_new_tokens + num_lookahead_tokens,
+            self.max_model_len)
+        num_blocks_to_allocate = (
+            self.allocators[Device.GPU].single_type_manager.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=[],
+            ))
+        return self._can_swap(Device.GPU, num_blocks_to_allocate)
+
+    def can_swap_out(self, request: Request) -> bool:
+        num_cached_blocks = len(self.allocators[Device.GPU].single_type_manager.req_to_blocks[request.request_id])
+        return self._can_swap(Device.CPU, num_cached_blocks)
+
+    def swap(self,request: Request, src_device: Device, dst_device: Device)-> list[tuple[int, int]]:
+        src_block_ids = self._swap_out(request, src_device)
+        dst_block_ids = self._swap_in(request, dst_device)
+        block_id_mapping = []
+        for src_block_id, dst_block_id in zip(src_block_ids, dst_block_ids):
+            block_id_mapping.append((src_block_id, dst_block_id))
+        return block_id_mapping
+
+    def _swap_in(self,request: Request, device: Device) -> list[tuple[int, int]]:
+        kv_cache_blocks = self.allocators[device].allocate_slots(request, 0, is_swap=True)
+        if kv_cache_blocks is None:
+            return []
+        dst_block_ids = [block.block_id for block in kv_cache_blocks.blocks]
+        return dst_block_ids
+
+    def _swap_out(self,request: Request, device: Device) -> list[int]:
+        src_blocks = self.allocators[device].single_type_manager.req_to_blocks[request.request_id]
+        src_block_ids = [block.block_id for block in src_blocks]
+        self.allocators[device].free(request)
+        return src_block_ids
+
+    def free(self, request: Request, device: Device) -> None:
+        self.allocators[device].free(request)
